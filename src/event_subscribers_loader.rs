@@ -36,7 +36,7 @@ impl EventListener {
 
 #[derive(Clone)]
 pub struct EventSubscribersLoader {
-    eventEmitter: Arc<Mutex<EventEmitter2>>,
+    eventEmitter: EventEmitter2,
     eventEmitterReadinessWatcher: EventEmitterReadinessWatcher,
     options: EventEmitterModuleOptions,
     listeners: Arc<Mutex<Vec<EventListener>>>,
@@ -49,7 +49,7 @@ impl EventSubscribersLoader {
         options: EventEmitterModuleOptions,
     ) -> Self {
         Self {
-            eventEmitter: Arc::new(Mutex::new(eventEmitter)),
+            eventEmitter,
             eventEmitterReadinessWatcher,
             options,
             listeners: Arc::new(Mutex::new(Vec::new())),
@@ -70,7 +70,7 @@ impl EventSubscribersLoader {
     }
 
     pub fn onApplicationShutdown(&self) {
-        self.eventEmitter.lock().unwrap().removeAllListeners();
+        self.eventEmitter.removeAllListeners();
     }
 
     pub fn loadEventListeners(&self) -> EventSubscriberResult<()> {
@@ -85,7 +85,7 @@ impl EventSubscribersLoader {
         event: impl Into<EventName>,
         payload: EventPayload,
     ) -> Result<usize, EmitError> {
-        self.eventEmitter.lock().unwrap().emit(event, payload)
+        self.eventEmitter.emit(event, payload)
     }
 
     fn subscribeToEventIfListener(&self, listener: EventListener) -> EventSubscriberResult<()> {
@@ -93,7 +93,7 @@ impl EventSubscribersLoader {
         let callback = listener.callback.clone();
         let event = listener.metadata.event.clone();
 
-        let emitter = self.eventEmitter.lock().unwrap();
+        let emitter = &self.eventEmitter;
         if options
             .as_ref()
             .map(|item| item.prependListener)
