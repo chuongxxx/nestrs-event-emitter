@@ -3,13 +3,20 @@ use crate::event_subscribers_loader::EventSubscribersLoader;
 use crate::eventemitter2::EventEmitter2;
 use crate::interfaces::EventEmitterModuleOptions;
 use nest_core::{
+    discovery::DiscoveryModule,
     hooks::NativeLifecycle,
-    injector::instance_wrapper::InjectionToken,
+    injector::{
+        instance_wrapper::{
+            DependencySpec, InjectionToken, Instance, NativeConstructor, Provider as CoreProvider,
+        },
+        module::ProviderRegistration,
+        modules_container::ModulesContainer,
+    },
     interfaces::module_definition_interface::{
         IntoModuleDefinition, ModuleDefinition, ModuleMetadata, NativeProvider,
     },
 };
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderKind {
@@ -39,9 +46,13 @@ impl IntoModuleDefinition for DynamicModule {
     fn into_module_definition(self) -> Result<ModuleDefinition, String> {
         let mut module = ModuleMetadata::new::<EventEmitterModule>("EventEmitterModule");
         module.global = self.global;
+        module.imports.push(DiscoveryModule::definition());
         let emitter = InjectionToken::of::<EventEmitter2>();
         let readiness = InjectionToken::of::<EventEmitterReadinessWatcher>();
         let loader = InjectionToken::of::<EventSubscribersLoader>();
+        let discovery = InjectionToken::of::<Weak<ModulesContainer>>();
+        let subscriber_options = self.subscribers_loader.options().clone();
+        let subscribers_loader = self.subscribers_loader;
         module.exports = vec![emitter.clone(), readiness.clone()];
         module.providers = vec![
             NativeProvider::value(emitter, "EventEmitter2", Arc::new(self.event_emitter)),
@@ -53,7 +64,7 @@ impl IntoModuleDefinition for DynamicModule {
             NativeProvider::value(
                 InjectionToken::named(crate::EVENT_EMITTER_MODULE_OPTIONS),
                 "EventEmitterModuleOptions",
-                Arc::new(self.subscribers_loader.options().clone()),
+                Arc::new(subscriber_options),
             ),
             NativeProvider::value(
                 InjectionToken::of::<crate::EventsMetadataAccessor>(),
@@ -63,24 +74,52 @@ impl IntoModuleDefinition for DynamicModule {
             NativeProvider::value(
                 loader,
                 "EventSubscribersLoader",
-                Arc::new(self.subscribers_loader),
-            )
+                Arc::new(subscribers_loader.clone()),
+            ),
+            NativeProvider::new(ProviderRegistration::custom(
+                InjectionToken::of::<SubscriberLifecycle>(),
+                "SubscriberLifecycle",
+                CoreProvider::Factory {
+                    inject: vec![discovery.clone()],
+                },
+            ))
+            .with_constructor(NativeConstructor::sync(
+                vec![DependencySpec::required(discovery)],
+                move |args| {
+                    let discovery = args
+                        .into_iter()
+                        .next()
+                        .flatten()
+                        .ok_or("missing event discovery service")?
+                        .downcast::<Weak<ModulesContainer>>()
+                        .map_err(|_| "invalid event discovery service")?;
+                    Ok(Arc::new(SubscriberLifecycle {
+                        loader: subscribers_loader.clone(),
+                        discovery,
+                    }) as Instance)
+                },
+            ))
             .with_lifecycle(NativeLifecycle {
                 onApplicationBootstrap: Some(Arc::new(|instance, _| {
                     Box::pin(async move {
-                        let loader = instance
-                            .downcast::<EventSubscribersLoader>()
+                        let instance = instance
+                            .downcast::<SubscriberLifecycle>()
                             .map_err(|_| "invalid event subscriber loader")?;
-                        loader.onApplicationBootstrap();
+                        let modules = instance
+                            .discovery
+                            .upgrade()
+                            .ok_or("event module registry was closed")?;
+                        instance.loader.discover(&modules)?;
+                        instance.loader.onApplicationBootstrap();
                         Ok(())
                     })
                 })),
                 onApplicationShutdown: Some(Arc::new(|instance, _| {
                     Box::pin(async move {
-                        let loader = instance
-                            .downcast::<EventSubscribersLoader>()
+                        let instance = instance
+                            .downcast::<SubscriberLifecycle>()
                             .map_err(|_| "invalid event subscriber loader")?;
-                        loader.onApplicationShutdown();
+                        instance.loader.onApplicationShutdown();
                         Ok(())
                     })
                 })),
@@ -89,6 +128,11 @@ impl IntoModuleDefinition for DynamicModule {
         ];
         Ok(ModuleDefinition::dynamic_module(module))
     }
+}
+
+struct SubscriberLifecycle {
+    loader: EventSubscribersLoader,
+    discovery: Arc<Weak<ModulesContainer>>,
 }
 
 #[derive(Default)]

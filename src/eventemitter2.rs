@@ -89,7 +89,15 @@ pub enum EmitError {
     },
 }
 
-type ListenerCallback = Arc<dyn Fn(&[Value]) -> Result<(), String> + Send + Sync + 'static>;
+pub(crate) type AsyncListenerFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>;
+pub(crate) type EventContext = nest_core::injector::instance_wrapper::ContextId;
+
+#[derive(Clone)]
+enum ListenerCallback {
+    Sync(Arc<dyn Fn(&[Value]) -> Result<(), String> + Send + Sync>),
+    Async(Arc<dyn Fn(Arc<[Value]>, Option<EventContext>) -> AsyncListenerFuture + Send + Sync>),
+}
 
 #[derive(Clone)]
 struct Listener {
@@ -147,28 +155,28 @@ impl EventEmitter2 {
     where
         F: Fn(&[Value]) -> Result<(), String> + Send + Sync + 'static,
     {
-        self.insert_listener(event.into(), options.ttl, listener, false)
+        self.add_sync(event.into(), options.ttl, listener, false)
     }
 
     pub fn prependListener<F>(&self, event: impl Into<EventName>, listener: F) -> ListenerId
     where
         F: Fn(&[Value]) -> Result<(), String> + Send + Sync + 'static,
     {
-        self.insert_listener(event.into(), None, listener, true)
+        self.add_sync(event.into(), None, listener, true)
     }
 
     pub fn once<F>(&self, event: impl Into<EventName>, listener: F) -> ListenerId
     where
         F: Fn(&[Value]) -> Result<(), String> + Send + Sync + 'static,
     {
-        self.insert_listener(event.into(), Some(1), listener, false)
+        self.add_sync(event.into(), Some(1), listener, false)
     }
 
     pub fn many<F>(&self, event: impl Into<EventName>, ttl: usize, listener: F) -> ListenerId
     where
         F: Fn(&[Value]) -> Result<(), String> + Send + Sync + 'static,
     {
-        self.insert_listener(event.into(), Some(ttl), listener, false)
+        self.add_sync(event.into(), Some(ttl), listener, false)
     }
 
     pub fn off(&self, listener_id: ListenerId) -> bool {
@@ -212,43 +220,134 @@ impl EventEmitter2 {
         payload: EventPayload,
     ) -> Result<usize, EmitError> {
         let event = event.into();
-        let calls = {
-            let state = self.state.lock().unwrap();
-            state
-                .listeners
-                .iter()
-                .filter(|listener| self.event_matches(&listener.pattern, &event))
-                .map(|listener| (listener.id, listener.callback.clone()))
-                .collect::<Vec<_>>()
-        };
-
+        let payload: Arc<[Value]> = payload.into();
+        let calls = self.matching_listeners(&event);
         let mut emitted = 0;
-        for (listener_id, callback) in calls {
-            callback(&payload).map_err(|message| EmitError::Listener {
+        for listener in calls {
+            let error = |message| EmitError::Listener {
+                event: event.to_string(),
+                listener_id: listener.id,
+                message,
+            };
+            let runtime = if matches!(&listener.callback, ListenerCallback::Async(_)) {
+                Some(tokio::runtime::Handle::try_current().map_err(|err| error(err.to_string()))?)
+            } else {
+                None
+            };
+            if !self.claim_listener(&listener) {
+                continue;
+            }
+            match listener.callback {
+                ListenerCallback::Sync(callback) => callback(&payload).map_err(error)?,
+                ListenerCallback::Async(callback) => {
+                    let pending = callback(payload.clone(), None);
+                    let event = event.to_string();
+                    runtime.expect("async listener has a runtime").spawn(async move {
+                        if let Err(message) = pending.await {
+                            tracing::error!(%event, listener_id = listener.id, %message, "event listener failed");
+                        }
+                    });
+                }
+            }
+            emitted += 1;
+        }
+        Ok(emitted)
+    }
+
+    pub async fn emitAsync(
+        &self,
+        event: impl Into<EventName>,
+        payload: EventPayload,
+    ) -> Result<usize, EmitError> {
+        self.emit_async_in_context(event.into(), payload, None)
+            .await
+    }
+
+    /// Delivers an event inside the caller's existing DI request context for
+    /// modules configured to inherit it.
+    pub async fn emitAsyncWithContext(
+        &self,
+        event: impl Into<EventName>,
+        payload: EventPayload,
+        context: EventContext,
+    ) -> Result<usize, EmitError> {
+        self.emit_async_in_context(event.into(), payload, Some(context))
+            .await
+    }
+
+    async fn emit_async_in_context(
+        &self,
+        event: EventName,
+        payload: EventPayload,
+        context: Option<EventContext>,
+    ) -> Result<usize, EmitError> {
+        let payload: Arc<[Value]> = payload.into();
+        let mut emitted = 0;
+        let mut pending = Vec::new();
+        for listener in self.matching_listeners(&event) {
+            if !self.claim_listener(&listener) {
+                continue;
+            }
+            match listener.callback {
+                ListenerCallback::Sync(callback) => {
+                    callback(&payload).map_err(|message| EmitError::Listener {
+                        event: event.to_string(),
+                        listener_id: listener.id,
+                        message,
+                    })?
+                }
+                ListenerCallback::Async(callback) => {
+                    pending.push((listener.id, callback(payload.clone(), context.clone())))
+                }
+            }
+            emitted += 1;
+        }
+        for (listener_id, result) in futures_util::future::join_all(
+            pending
+                .into_iter()
+                .map(|(id, pending)| async move { (id, pending.await) }),
+        )
+        .await
+        {
+            result.map_err(|message| EmitError::Listener {
                 event: event.to_string(),
                 listener_id,
                 message,
             })?;
-            emitted += 1;
-
-            let mut state = self.state.lock().unwrap();
-            if let Some(listener) = state
-                .listeners
-                .iter_mut()
-                .find(|item| item.id == listener_id)
-            {
-                if let Some(remaining) = listener.remaining.as_mut() {
-                    *remaining = remaining.saturating_sub(1);
-                }
-            }
         }
+        Ok(emitted)
+    }
 
+    fn matching_listeners(&self, event: &EventName) -> Vec<Listener> {
         self.state
             .lock()
             .unwrap()
             .listeners
-            .retain(|listener| listener.remaining.map(|ttl| ttl > 0).unwrap_or(true));
-        Ok(emitted)
+            .iter()
+            .filter(|listener| self.event_matches(&listener.pattern, event))
+            .cloned()
+            .collect()
+    }
+
+    fn claim_listener(&self, listener: &Listener) -> bool {
+        if listener.remaining.is_none() {
+            return true;
+        }
+        let mut state = self.state.lock().unwrap();
+        let Some(index) = state
+            .listeners
+            .iter()
+            .position(|item| item.id == listener.id)
+        else {
+            return false;
+        };
+        let remaining = state.listeners[index].remaining.get_or_insert(0);
+        let claimed = *remaining > 0;
+        *remaining = remaining.saturating_sub(1);
+        if *remaining == 0 {
+            state.listeners.remove(index);
+        }
+        claimed
     }
 
     pub fn emit_single(
@@ -259,7 +358,7 @@ impl EventEmitter2 {
         self.emit(event, vec![payload])
     }
 
-    fn insert_listener<F>(
+    pub(crate) fn add_sync<F>(
         &self,
         pattern: EventName,
         ttl: Option<usize>,
@@ -269,13 +368,46 @@ impl EventEmitter2 {
     where
         F: Fn(&[Value]) -> Result<(), String> + Send + Sync + 'static,
     {
+        self.insert_listener(
+            pattern,
+            ttl,
+            ListenerCallback::Sync(Arc::new(listener)),
+            prepend,
+        )
+    }
+
+    pub(crate) fn add_async(
+        &self,
+        pattern: EventName,
+        ttl: Option<usize>,
+        listener: impl Fn(Arc<[Value]>, Option<EventContext>) -> AsyncListenerFuture
+        + Send
+        + Sync
+        + 'static,
+        prepend: bool,
+    ) -> ListenerId {
+        self.insert_listener(
+            pattern,
+            ttl,
+            ListenerCallback::Async(Arc::new(listener)),
+            prepend,
+        )
+    }
+
+    fn insert_listener(
+        &self,
+        pattern: EventName,
+        ttl: Option<usize>,
+        callback: ListenerCallback,
+        prepend: bool,
+    ) -> ListenerId {
         let mut state = self.state.lock().unwrap();
         let id = state.next_id;
         state.next_id += 1;
         let listener = Listener {
             id,
             pattern,
-            callback: Arc::new(listener),
+            callback,
             remaining: ttl,
         };
         if prepend {

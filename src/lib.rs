@@ -21,6 +21,8 @@ pub mod eventemitter2;
 pub mod events_metadata_accessor;
 pub mod interfaces;
 pub mod utils;
+#[doc(hidden)]
+pub use inventory;
 
 pub use constants::{EVENT_EMITTER_MODULE_OPTIONS, EVENT_LISTENER_METADATA, EVENT_PAYLOAD};
 pub use decorators::{OnEvent, OnEventMetadata, OnEventType};
