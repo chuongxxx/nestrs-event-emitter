@@ -1,6 +1,6 @@
 [package]
 name = "nestrs-event-emitter"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 description = "Rust port of @nestjs/event-emitter with an EventEmitter2-compatible core."
 license = "MIT"
@@ -18,8 +18,8 @@ futures-util = "0.3"
 tokio = { version = "1", features = ["rt"] }
 tracing = "0.1"
 inventory = "0.3"
-nest-core = { package = "nestrs-nest", path = "../nestrs-nest/packages/core", version = "0.2.2" }
-event-emitter-macros = { path = "../nestrs-event-emitter-macros", package = "nestrs-event-emitter-macros", version = "0.1.2" }
+nest-core = { package = "nestrs-nest", version = "0.2.3" }
+event-emitter-macros = { package = "nestrs-event-emitter-macros", version = "0.1.2" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"

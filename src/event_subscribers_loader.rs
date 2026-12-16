@@ -91,6 +91,21 @@ pub enum EventSubscriberError {
     Emit(#[from] EmitError),
 }
 
+/// Decodes the single event argument for typed subscriber macros.
+#[doc(hidden)]
+pub fn decode_event_payload<T: serde::de::DeserializeOwned>(
+    payload: &[Value],
+) -> EventSubscriberResult<T> {
+    let [value] = payload else {
+        return Err(EventSubscriberError::Listener(
+            "typed event listener requires exactly one payload argument".into(),
+        ));
+    };
+    T::deserialize(value).map_err(|_| {
+        EventSubscriberError::Listener("event payload does not match the listener type".into())
+    })
+}
+
 #[derive(Clone)]
 pub struct EventListener {
     pub metadata: OnEventMetadata,
